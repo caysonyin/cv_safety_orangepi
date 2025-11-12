@@ -6,38 +6,16 @@ import argparse
 from typing import Union
 
 import cv2
-from google.protobuf import __version__ as _protobuf_version
-from google.protobuf.descriptor import FieldDescriptor
 import mediapipe as mp
 from mediapipe import Image as MPImage, ImageFormat
 from mediapipe.tasks import python as mp_python
 from mediapipe.tasks.python import vision as mp_vision
 
 
-def _ensure_compatible_protobuf():
-    parts = []
-    for chunk in _protobuf_version.split("."):
-        if not chunk.isdigit():
-            break
-        parts.append(int(chunk))
-    major_minor = tuple(parts[:2]) if len(parts) >= 2 else (0, 0)
-    incompatible_version = major_minor >= (3, 21)
-    missing_constructor = not hasattr(FieldDescriptor, "_default_constructor")
-    if incompatible_version or missing_constructor:
-        raise RuntimeError(
-            "Detected protobuf version "
-            f"{_protobuf_version}. Mediapipe Tasks require protobuf 3.20.x. "
-            "Please run `pip install --force-reinstall \"protobuf>=3.20,<3.21\"` "
-            "inside your cv-safety environment."
-        )
-
-
 def main(video_source: Union[int, str] = 0, window_name: str = "实时姿态检测"):
     """主函数 - 最简化的实时摄像头姿态检测"""
     print("启动实时摄像头姿态检测...")
     print("按 'q' 键退出")
-
-    _ensure_compatible_protobuf()
 
     cap = cv2.VideoCapture(video_source)
     if not cap.isOpened():

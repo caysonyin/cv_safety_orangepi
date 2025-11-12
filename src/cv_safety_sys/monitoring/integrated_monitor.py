@@ -9,7 +9,6 @@
 from __future__ import annotations
 
 import argparse
-import sys
 import time
 from collections import deque
 from dataclasses import dataclass
@@ -20,26 +19,30 @@ import cv2
 import mediapipe as mp
 import numpy as np
 
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
-# Ensure `object_protection` package imports work when running this file directly.
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(PROJECT_ROOT))
-
 from mediapipe import Image as MPImage, ImageFormat
 from mediapipe.tasks import python as mp_python
 from mediapipe.tasks.python import vision as mp_vision
 
-from object_protection.video_relic_tracking import SimpleTracker, VideoRelicTracker
-from object_protection.mindyolo_adapter import (
-    DEFAULT_CONFIG_PATH,
-    MindYOLODetector,
-    create_default_detector,
+from cv_safety_sys.detection.yolov7_tracker import (
+    SimpleTracker,
+    VideoRelicTracker,
+    DEFAULT_YOLO_MODEL_PATH,
+    download_yolov7_tiny,
+    load_model,
 )
-from WebcamPoseDetection.download_model import download_model as download_pose_model
+from cv_safety_sys.pose.model_downloader import (
+    DEFAULT_MODEL_PATH as DEFAULT_POSE_MODEL_PATH,
+    download_model as download_pose_model,
+)
+from cv_safety_sys.utils import put_text
 
 
 POSE_CONNECTIONS = tuple(mp.solutions.pose.POSE_CONNECTIONS)
-DANGEROUS_CLASSES = {'tennis racket'}  # 仅关注网球拍作为危险物品
+DANGEROUS_CLASSES = {
+    'knife',
+    'scissors',
+    'baseball bat',
+}
 
 
 def point_in_bbox(point: Tuple[int, int], bbox: Sequence[int]) -> bool:
@@ -137,15 +140,19 @@ class IntegratedSafetyMonitor(VideoRelicTracker):
 
     def __init__(
         self,
-        detector: MindYOLODetector,
+        model,
+        device,
         *,
         pose_model_path: str,
         confidence_threshold: float = 0.1,
+        create_window: bool = True,
     ):
         super().__init__(
-            detector,
+            model,
+            device,
             confidence_threshold=confidence_threshold,
             window_name="文物安全协同防护系统",
+            create_window=create_window,
         )
 
         self.pose_helper = PoseLandmarkHelper(pose_model_path)
@@ -165,6 +172,9 @@ class IntegratedSafetyMonitor(VideoRelicTracker):
         self.toast_message: str | None = None
         self.toast_color: Tuple[int, int, int] = (0, 170, 255)
         self.toast_expire: float = 0.0
+        self.frame_count = 0
+        self.last_frame_shape: Tuple[int, int, int] | None = None
+        self.active_person_alerts: Dict[int, Dict[str, object]] = {}
 
     # ------------------------------------------------------------------
     # 数据准备
@@ -184,6 +194,12 @@ class IntegratedSafetyMonitor(VideoRelicTracker):
         self.dangerous_detections = dangers
 
         self.person_tracks = self.person_tracker.update(self.person_detections)
+        assignments = self.person_tracker.get_last_assignments()
+
+        if assignments:
+            for idx, det in enumerate(self.person_detections):
+                det['track_id'] = assignments.get(idx)
+            return
 
         if not self.person_tracks:
             for det in self.person_detections:
@@ -230,13 +246,14 @@ class IntegratedSafetyMonitor(VideoRelicTracker):
             if track_id is None or track_id not in self.selected_relics:
                 continue
 
-            fence_info = self.calculate_safety_fence(detection['bbox'], frame_shape)
+            fence_info = self.get_detection_fence_info(detection, frame_shape)
             detection['fence_info'] = fence_info
             fences.append(
                 {
                     'bbox': fence_info['fence_bbox'],
                     'track_id': track_id,
                     'label': detection.get('class_name', 'relic'),
+                    'manual': fence_info.get('manual', False),
                 }
             )
 
@@ -251,12 +268,20 @@ class IntegratedSafetyMonitor(VideoRelicTracker):
         for person in self.person_detections:
             person['is_risky'] = False
             person['risk_messages'] = []
+            track_id = person.get('track_id')
+            if track_id is not None:
+                entry = self.active_person_alerts.get(track_id)
+                if entry:
+                    person['is_risky'] = True
+                    person['risk_messages'].extend(entry.get('messages', []))
 
         for person in self.person_detections:
             points = person.get('pose_points', [])
             bbox = person['bbox']
             person_id = person.get('track_id')
             label = f"人员 {person_id}" if person_id is not None else "人员"
+            if person_id is not None:
+                label = f"人员 ID:{person_id}"
 
             # 危险物品绑定
             for danger in self.dangerous_detections:
@@ -268,6 +293,13 @@ class IntegratedSafetyMonitor(VideoRelicTracker):
                     message = f"{label} 携带疑似 {danger['class_name']}"
                     person['is_risky'] = True
                     person['risk_messages'].append(message)
+                    if person_id is not None:
+                        self._persist_person_alert(
+                            person_id,
+                            label,
+                            message,
+                            severity="danger",
+                        )
                     alerts.append(message)
 
             # 电子栅栏入侵
@@ -278,9 +310,68 @@ class IntegratedSafetyMonitor(VideoRelicTracker):
                     message = f"{label} 侵入 {fence['label']} 安全栅栏"
                     person['is_risky'] = True
                     person['risk_messages'].append(message)
+                    if person_id is not None:
+                        self._persist_person_alert(
+                            person_id,
+                            label,
+                            message,
+                            severity="intrusion",
+                        )
                     alerts.append(message)
 
+        self._cleanup_inactive_alerts()
+
         return alerts
+
+    def _persist_person_alert(
+        self,
+        track_id: int,
+        label: str,
+        message: str,
+        *,
+        severity: str,
+    ) -> None:
+        entry = self.active_person_alerts.get(track_id)
+        if entry is None:
+            entry = {
+                'track_id': track_id,
+                'label': label,
+                'messages': [],
+                'severity': severity,
+                'created_at': time.time(),
+            }
+            self.active_person_alerts[track_id] = entry
+        entry['label'] = label
+        entry['updated_at'] = time.time()
+        existing = entry.get('messages', [])
+        if message not in existing:
+            existing.append(message)
+            entry['messages'] = existing
+        if entry.get('severity') != 'danger' and severity == 'danger':
+            entry['severity'] = 'danger'
+
+    def _cleanup_inactive_alerts(self) -> None:
+        active_ids = set(self.person_tracks.keys())
+        for track_id in list(self.active_person_alerts.keys()):
+            if track_id not in active_ids:
+                del self.active_person_alerts[track_id]
+
+    def _format_active_alerts(self) -> List[Dict[str, object]]:
+        alerts: List[Dict[str, object]] = []
+        for entry in self.active_person_alerts.values():
+            alerts.append(
+                {
+                    'track_id': entry['track_id'],
+                    'label': entry.get('label', f"人员 ID:{entry['track_id']}"),
+                    'messages': list(entry.get('messages', [])),
+                    'severity': entry.get('severity', 'intrusion'),
+                }
+            )
+        return alerts
+
+    def acknowledge_alert(self, track_id: int) -> bool:
+        removed = self.active_person_alerts.pop(track_id, None)
+        return removed is not None
 
     # ------------------------------------------------------------------
     # 绘制与展示
@@ -307,148 +398,9 @@ class IntegratedSafetyMonitor(VideoRelicTracker):
         color: Tuple[int, int, int] = (0, 170, 255),
         duration: float = 2.5,
     ) -> None:
-        if not self.gui_enabled:
-            print(f"[提示] {message}")
-            return
         self.toast_message = message
         self.toast_color = color
         self.toast_expire = time.time() + duration
-
-    def _render_toast(self, frame: np.ndarray) -> None:
-        if not self.gui_enabled:
-            return
-        if not self.toast_message or time.time() > self.toast_expire:
-            return
-
-        h, w = frame.shape[:2]
-        overlay = frame.copy()
-        box_width = min(w - 40, 520)
-        box_height = 44
-        x1 = (w - box_width) // 2
-        y1 = h - box_height - 30
-        cv2.rectangle(overlay, (x1, y1), (x1 + box_width, y1 + box_height), (20, 24, 35), -1)
-        cv2.rectangle(overlay, (x1, y1), (x1 + box_width, y1 + box_height), self.toast_color, 2)
-        cv2.addWeighted(overlay, 0.7, frame, 0.3, 0, frame)
-        cv2.putText(
-            frame,
-            self.toast_message,
-            (x1 + 16, y1 + 28),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.65,
-            self.toast_color,
-            2,
-        )
-
-    @staticmethod
-    def _draw_header(frame: np.ndarray, stage: str) -> None:
-        h, w = frame.shape[:2]
-        overlay = frame.copy()
-        cv2.rectangle(overlay, (0, 0), (w, 68), (24, 28, 40), -1)
-        cv2.addWeighted(overlay, 0.6, frame, 0.4, 0, frame)
-        cv2.putText(
-            frame,
-            "文物安全协同防护系统",
-            (22, 42),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.9,
-            (255, 255, 255),
-            2,
-        )
-        stage_map = {
-            "selection": "工作流阶段：文物选择",
-            "monitoring": "工作流阶段：实时监控",
-        }
-        stage_text = stage_map.get(stage, stage)
-        cv2.putText(
-            frame,
-            stage_text,
-            (w - 320, 42),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.7,
-            (120, 200, 255),
-            2,
-        )
-
-    @staticmethod
-    def _draw_footer(frame: np.ndarray) -> None:
-        h, w = frame.shape[:2]
-        overlay = frame.copy()
-        footer_height = 44
-        cv2.rectangle(overlay, (0, h - footer_height), (w, h), (24, 28, 40), -1)
-        cv2.addWeighted(overlay, 0.5, frame, 0.5, 0, frame)
-        instructions = (
-            "鼠标左键选中/取消 · Enter 开始监控 · R 重新选择 · S 保存画面 · ESC 退出"
-        )
-        cv2.putText(
-            frame,
-            instructions,
-            (20, h - 12),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.55,
-            (200, 200, 200),
-            1,
-        )
-
-    @staticmethod
-    def _draw_info_block(
-        frame: np.ndarray,
-        top_left: Tuple[int, int],
-        width: int,
-        title: str,
-        lines: Sequence[str],
-        accent_color: Tuple[int, int, int] = (0, 170, 255),
-    ) -> None:
-        x, y = top_left
-        overlay = frame.copy()
-        line_height = 24
-        block_height = 50 + len(lines) * line_height
-        cv2.rectangle(overlay, (x, y), (x + width, y + block_height), (28, 32, 45), -1)
-        cv2.rectangle(overlay, (x, y), (x + width, y + 4), accent_color, -1)
-        cv2.addWeighted(overlay, 0.65, frame, 0.35, 0, frame)
-
-        cv2.putText(
-            frame,
-            title,
-            (x + 16, y + 30),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.7,
-            (255, 255, 255),
-            2,
-        )
-
-        for idx, line in enumerate(lines):
-            cv2.putText(
-                frame,
-                line,
-                (x + 16, y + 30 + (idx + 1) * line_height),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.55,
-                (210, 210, 210),
-                1,
-            )
-
-    def _draw_selection_overlay(self, frame: np.ndarray) -> None:
-        hints = [
-            "1. 通过鼠标左键点击检测框选择需要保护的文物",
-            "2. 选中文物后系统会自动生成安全电子栅栏",
-            "3. 确认无误后按 Enter 键进入实时监控阶段",
-        ]
-        self._draw_info_block(frame, (20, 90), 360, "文物选择与栅栏设定", hints)
-
-    def _format_duration(self, seconds: float) -> str:
-        seconds = max(0, int(seconds))
-        mins, secs = divmod(seconds, 60)
-        return f"{mins:02d}:{secs:02d}"
-
-    def _draw_monitoring_summary(self, frame: np.ndarray) -> None:
-        elapsed = self._format_duration(time.time() - self.session_start_time)
-        stats = [
-            f"监控时长：{elapsed}",
-            f"监控文物：{len(self.selected_relics)} 件",
-            f"在场人员：{len(self.person_detections)} 名",
-            f"累计报警：{self.total_alerts} 次",
-        ]
-        self._draw_info_block(frame, (20, 90), 320, "实时安全摘要", stats, (80, 200, 120))
 
     def _draw_active_fence_overlay(self, frame: np.ndarray) -> None:
         if not self.active_fences:
@@ -463,15 +415,26 @@ class IntegratedSafetyMonitor(VideoRelicTracker):
         for fence in self.active_fences:
             x1, y1, x2, y2 = map(int, fence['bbox'])
             cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 120, 255), 2)
-            cv2.putText(
-                frame,
-                f"{fence['label']} 安全区",
-                (x1 + 6, y1 + 24),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.55,
-                (255, 255, 255),
-                2,
-            )
+            if self.workflow_stage == "selection":
+                handle_color = (255, 255, 255)
+                if fence.get('manual'):
+                    handle_color = (0, 255, 255)
+                corners = [
+                    (x1, y1),
+                    (x2, y1),
+                    (x1, y2),
+                    (x2, y2),
+                ]
+                edges = [
+                    ((x1 + x2) // 2, y1),
+                    ((x1 + x2) // 2, y2),
+                    (x1, (y1 + y2) // 2),
+                    (x2, (y1 + y2) // 2),
+                ]
+                for point in corners:
+                    cv2.circle(frame, point, 4, handle_color, -1)
+                for point in edges:
+                    cv2.circle(frame, point, 3, handle_color, -1)
 
     def _draw_pose(self, frame: np.ndarray, pose_entries: Sequence[PoseEntry]) -> None:
         for entry in pose_entries:
@@ -488,142 +451,198 @@ class IntegratedSafetyMonitor(VideoRelicTracker):
             for x, y in points:
                 cv2.circle(frame, (x, y), 3, (0, 255, 255), -1)
 
+    def _draw_label_block(
+        self,
+        frame: np.ndarray,
+        text_lines: Sequence[str],
+        origin: Tuple[int, int],
+        *,
+        color: Tuple[int, int, int],
+    ) -> None:
+        if not text_lines:
+            return
+        x, y = origin
+        font = cv2.FONT_HERSHEY_SIMPLEX
+        font_scale = 0.55
+        thickness = 2
+        line_height = 18
+        max_width = 0
+        for line in text_lines:
+            (w, h), _ = cv2.getTextSize(line, font, font_scale, thickness)
+            max_width = max(max_width, w)
+        padding = 6
+        total_height = line_height * len(text_lines) + padding
+        bg_top = max(0, y - total_height)
+        bg_bottom = y
+        bg_right = x + max_width + padding * 2
+        cv2.rectangle(frame, (x, bg_top), (bg_right, bg_bottom), (0, 0, 0), -1)
+        for idx, line in enumerate(text_lines):
+            baseline_y = y - (len(text_lines) - idx - 1) * line_height - 6
+            put_text(
+                frame,
+                line,
+                (x + 6, baseline_y),
+                font,
+                font_scale,
+                color,
+                thickness,
+                cv2.LINE_AA,
+            )
+
     def _draw_persons(self, frame: np.ndarray) -> None:
         for person in self.person_detections:
             x1, y1, x2, y2 = map(int, person['bbox'])
-            color = (0, 128, 255)
-            if person.get('is_risky'):
+            track_id = person.get('track_id')
+            is_risky = bool(person.get('is_risky'))
+            color = (60, 200, 255)
+            thickness = 2
+            if is_risky:
                 color = (0, 0, 255)
+                thickness = 4
 
-            cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
-
-            label = person.get('track_id')
-            if label is not None:
-                text = f"Person {label}"
+            cv2.rectangle(frame, (x1, y1), (x2, y2), color, thickness)
+            label_lines: List[str] = []
+            if track_id is not None:
+                label_lines.append(f"ID:{track_id}")
             else:
-                text = "Person"
-
-            cv2.putText(
-                frame,
-                text,
-                (x1, y1 - 8),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.6,
-                color,
-                2,
-            )
-
-            for idx, message in enumerate(person.get('risk_messages', [])):
-                cv2.putText(
-                    frame,
-                    message,
-                    (x1, y2 + 20 + idx * 18),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.5,
-                    (0, 0, 255),
-                    1,
-                )
+                label_lines.append("人员")
+            for message in person.get('risk_messages', [])[:2]:
+                label_lines.append(message)
+            self._draw_label_block(frame, label_lines, (x1, y1), color=color)
 
     def _draw_dangerous_items(self, frame: np.ndarray) -> None:
         for danger in self.dangerous_detections:
             x1, y1, x2, y2 = map(int, danger['bbox'])
-            cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 165, 255), 2)
-            label = f"{danger['class_name']} {danger['confidence']:.2f}"
-            cv2.putText(
+            label = danger.get('class_name', 'danger')
+            confidence = float(danger.get('confidence', 0.0))
+            text = f"{label} ({confidence:.2f})"
+            cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 80, 255), 2)
+            cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 0, 255), 4)
+            self._draw_label_block(
                 frame,
-                label,
-                (x1, max(0, y1 - 8)),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.5,
-                (0, 165, 255),
-                2,
-            )
-
-    def _draw_alert_panel(self, frame: np.ndarray, alerts: Sequence[str]) -> None:
-        timestamp = time.time()
-
-        for alert in alerts:
-            self.alert_history.append((timestamp, alert))
-
-        h, w = frame.shape[:2]
-        panel_width = min(340, w // 3)
-        panel_x1 = w - panel_width - 20
-        panel_y1 = 90
-        panel_x2 = w - 20
-        panel_y2 = panel_y1 + 210
-
-        overlay = frame.copy()
-        cv2.rectangle(overlay, (panel_x1, panel_y1), (panel_x2, panel_y2), (28, 32, 45), -1)
-        cv2.rectangle(overlay, (panel_x1, panel_y1), (panel_x2, panel_y1 + 4), (0, 120, 255), -1)
-        cv2.addWeighted(overlay, 0.65, frame, 0.35, 0, frame)
-
-        cv2.putText(
-            frame,
-            "安全事件监控",
-            (panel_x1 + 16, panel_y1 + 32),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.7,
-            (255, 255, 255),
-            2,
-        )
-
-        cv2.putText(
-            frame,
-            f"危险物品：{len(self.dangerous_detections)}",
-            (panel_x1 + 16, panel_y1 + 64),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.55,
-            (210, 210, 210),
-            1,
-        )
-        cv2.putText(
-            frame,
-            f"入侵栅栏：{self.total_intrusions}",
-            (panel_x1 + 16, panel_y1 + 88),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.55,
-            (210, 210, 210),
-            1,
-        )
-        cv2.putText(
-            frame,
-            f"危险携带：{self.total_dangerous_flags}",
-            (panel_x1 + 16, panel_y1 + 112),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.55,
-            (210, 210, 210),
-            1,
-        )
-
-        recent_alerts = [msg for _, msg in reversed(self.alert_history)]
-        recent_alerts = recent_alerts[:4]
-
-        base_y = panel_y1 + 140
-        if recent_alerts:
-            cv2.putText(
-                frame,
-                "实时报警:",
-                (panel_x1 + 16, base_y - 10),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.55,
-                (0, 0, 255),
-                1,
-            )
-
-        for idx, msg in enumerate(recent_alerts):
-            cv2.putText(
-                frame,
-                msg,
-                (panel_x1 + 16, base_y + idx * 22),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.5,
-                (255, 170, 170),
-                1,
+                [text],
+                (x1, max(0, y1 - 4)),
+                color=(0, 0, 255),
             )
 
     # ------------------------------------------------------------------
     # 主流程
     # ------------------------------------------------------------------
+    def enter_selection_mode(self) -> None:
+        """切换到文物选择阶段。"""
+        self._change_stage("selection")
+
+    def start_monitoring(self) -> bool:
+        """尝试进入实时监控阶段。"""
+        if not self.selected_relics:
+            self._show_toast("请先选择至少一个文物", (0, 0, 255))
+            return False
+        if self.workflow_stage != "monitoring":
+            self._change_stage("monitoring")
+        else:
+            self._show_toast("系统已在监控模式运行", (120, 200, 255), 1.6)
+        return True
+
+    def pick_fence_handle(
+        self,
+        x: int,
+        y: int,
+        tolerance: int = 14,
+    ) -> Dict[str, object] | None:
+        """寻找距离鼠标最近的电子栅栏可拖拽点。"""
+        return self.find_fence_handle(x, y, tolerance=tolerance)
+
+    def adjust_fence_bbox(
+        self,
+        track_id: int,
+        bbox: Sequence[int],
+    ) -> List[int] | None:
+        """根据拖拽结果更新手动电子栅栏。"""
+        return self.update_manual_fence(track_id, bbox)
+
+    def get_recent_alerts(self, limit: int = 4) -> List[str]:
+        """返回近期报警信息。"""
+        return [msg for _, msg in list(reversed(self.alert_history))[:limit]]
+
+    def process_frame(self, frame: np.ndarray) -> Dict[str, object]:
+        """处理单帧图像并返回渲染结果与状态信息。"""
+
+        if frame is None:
+            raise ValueError("输入帧不能为空")
+
+        self.frame_count += 1
+        self.last_frame_shape = frame.shape
+
+        all_detections = self._detect_all_objects(frame)
+        self.relic_detections = self.detect_relics(frame, all_detections)
+        self.update_tracking(self.relic_detections)
+        self._update_person_detections(all_detections)
+
+        pose_entries = self.pose_helper.detect(frame)
+        self._match_pose_to_persons(pose_entries)
+        self._build_active_fences(frame.shape)
+
+        if self.workflow_stage == "selection":
+            alerts: List[str] = []
+        else:
+            alerts = self._analyse_risks()
+
+        canvas = self.draw_detections(frame, show_labels=False)
+        self._draw_active_fence_overlay(canvas)
+        self._draw_pose(canvas, pose_entries)
+        self._draw_persons(canvas)
+        self._draw_dangerous_items(canvas)
+
+        if alerts:
+            self.total_alerts += len(alerts)
+            timestamp = time.time()
+            for alert in alerts:
+                self.alert_history.append((timestamp, alert))
+                if "侵入" in alert:
+                    self.total_intrusions += 1
+                if "携带" in alert:
+                    self.total_dangerous_flags += 1
+
+        status = {
+            'stage': self.workflow_stage,
+            'monitoring_active': self.monitoring_active,
+            'frame_count': self.frame_count,
+            'selected_relics': sorted(self.selected_relics),
+            'person_count': len(self.person_detections),
+            'dangerous_items': [
+                {
+                    'label': det.get('class_name', ''),
+                    'confidence': float(det.get('confidence', 0.0)),
+                }
+                for det in self.dangerous_detections
+            ],
+            'active_alerts': self._format_active_alerts(),
+            'alerts': list(alerts),
+            'recent_alerts': self.get_recent_alerts(),
+            'total_alerts': self.total_alerts,
+            'total_intrusions': self.total_intrusions,
+            'total_dangerous_flags': self.total_dangerous_flags,
+            'fence_count': len(self.active_fences),
+            'manual_fence_ids': sorted(self.manual_fences.keys()),
+            'session_duration': time.time() - self.session_start_time
+            if self.monitoring_active
+            else 0.0,
+            'toast': {
+                'message': self.toast_message,
+                'color': self.toast_color,
+                'expire': self.toast_expire,
+            }
+            if self.toast_message
+            else None,
+        }
+
+        return {
+            'frame': canvas,
+            'pose_entries': pose_entries,
+            'alerts': alerts,
+            'status': status,
+        }
+
     def run(self, video_source: int | str = 0) -> None:
         cap = cv2.VideoCapture(video_source)
 
@@ -635,15 +654,10 @@ class IntegratedSafetyMonitor(VideoRelicTracker):
 
         print("=== 文物安全协同防护系统 ===")
         print("操作提示: 点击选中文物，Enter确认，ESC退出，S保存当前帧")
-        if not self.gui_enabled:
-            print("检测到当前环境不支持OpenCV窗口显示，系统将以无GUI模式直接进入实时监控。")
-            if self.workflow_stage != "monitoring":
-                self._change_stage("monitoring")
+        if self.workflow_stage != "selection":
+            self._change_stage("selection")
         else:
-            if self.workflow_stage != "selection":
-                self._change_stage("selection")
-            else:
-                self._show_toast("请选择需要保护的文物，并按 Enter 进入监控", (0, 170, 255))
+            self._show_toast("请选择需要保护的文物，并按 Enter 进入监控", (0, 170, 255))
 
         try:
             while True:
@@ -654,77 +668,38 @@ class IntegratedSafetyMonitor(VideoRelicTracker):
                 frame_count += 1
 
                 all_detections = self._detect_all_objects(frame)
+                self.relic_detections = self.detect_relics(frame, all_detections)
+                self.update_tracking(self.relic_detections)
+                self._update_person_detections(all_detections)
+
+                pose_entries = self.pose_helper.detect(frame)
+                self._match_pose_to_persons(pose_entries)
+                self._build_active_fences(frame.shape)
 
                 if self.workflow_stage == "selection":
-                    cup_detections = [
-                        det for det in all_detections if det['class_name'] == 'cup'
-                    ]
-                    self.relic_detections = self.detect_relics(frame, cup_detections)
-                    self.update_tracking(self.relic_detections)
-                    self.person_detections = []
-                    self.dangerous_detections = []
-                    self.person_tracks = {}
-                    self.active_fences = []
-                    pose_entries: List[PoseEntry] = []
                     alerts: List[str] = []
                 else:
-                    relevant_classes = {'cup', 'person', 'tennis racket'}
-                    filtered_detections = [
-                        det for det in all_detections if det['class_name'] in relevant_classes
-                    ]
-                    cup_detections = [
-                        det for det in filtered_detections if det['class_name'] == 'cup'
-                    ]
-                    self.relic_detections = self.detect_relics(frame, cup_detections)
-                    self.update_tracking(self.relic_detections)
-                    self._update_person_detections(filtered_detections)
-
-                    pose_entries = self.pose_helper.detect(frame)
-                    self._match_pose_to_persons(pose_entries)
-                    self._build_active_fences(frame.shape)
                     alerts = self._analyse_risks()
 
-                canvas = self.draw_detections(frame)
-
-                if self.workflow_stage == "monitoring":
-                    self._draw_active_fence_overlay(canvas)
-                    self._draw_pose(canvas, pose_entries)
-                    self._draw_persons(canvas)
-                    self._draw_dangerous_items(canvas)
-                    self._draw_alert_panel(canvas, alerts)
+                canvas = self.draw_detections(frame, show_labels=False)
+                self._draw_active_fence_overlay(canvas)
+                self._draw_pose(canvas, pose_entries)
+                self._draw_persons(canvas)
+                self._draw_dangerous_items(canvas)
 
                 if alerts:
                     self.total_alerts += len(alerts)
+                    timestamp = time.time()
                     for alert in alerts:
+                        self.alert_history.append((timestamp, alert))
                         if "侵入" in alert:
                             self.total_intrusions += 1
                         if "携带" in alert:
                             self.total_dangerous_flags += 1
 
-                cv2.putText(
-                    canvas,
-                    f"Frame: {frame_count}",
-                    (10, 30),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.8,
-                    (255, 255, 255),
-                    2,
-                )
+                cv2.imshow(self.window_name, canvas)
 
-                self._draw_header(canvas, self.workflow_stage)
-                self._draw_footer(canvas)
-                if self.workflow_stage == "selection":
-                    self._draw_selection_overlay(canvas)
-                else:
-                    self._draw_monitoring_summary(canvas)
-                self._render_toast(canvas)
-
-                if self.gui_enabled:
-                    cv2.imshow(self.window_name, canvas)
-                    key = cv2.waitKey(1) & 0xFF
-                else:
-                    key = -1
-                    time.sleep(0.03)
+                key = cv2.waitKey(1) & 0xFF
                 if key == 27:
                     break
                 if key == 13:
@@ -749,35 +724,15 @@ class IntegratedSafetyMonitor(VideoRelicTracker):
         finally:
             cap.release()
             self.pose_helper.close()
-            if self.gui_enabled:
-                cv2.destroyAllWindows()
+            cv2.destroyAllWindows()
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="文物安全协同防护系统")
     parser.add_argument('--source', type=str, default='0', help='视频源(0=摄像头或视频文件路径)')
     parser.add_argument('--conf', type=float, default=0.25, help='YOLO置信度阈值')
-    parser.add_argument('--pose-model', type=str, default='models/pose_landmarker_full.task', help='姿态模型路径')
-    parser.add_argument('--iou', type=float, default=0.65, help='MindYOLO NMS IoU阈值')
-    parser.add_argument('--weight', type=str, default=None, help='MindYOLO权重(.ckpt)路径，默认自动下载')
-    parser.add_argument(
-        '--config',
-        type=str,
-        default=str(DEFAULT_CONFIG_PATH),
-        help='MindYOLO配置文件路径',
-    )
-    parser.add_argument(
-        '--device-target',
-        type=str,
-        default='Ascend',
-        help='MindSpore运行设备(Ascend/GPU/CPU)',
-    )
-    parser.add_argument(
-        '--device-id',
-        type=int,
-        default=None,
-        help='Ascend设备ID，默认读取环境变量DEVICE_ID',
-    )
+    parser.add_argument('--pose-model', type=str, default=str(DEFAULT_POSE_MODEL_PATH), help='姿态模型路径')
+    parser.add_argument('--yolo-model', type=str, default=str(DEFAULT_YOLO_MODEL_PATH), help='YOLO 模型路径')
     return parser.parse_args()
 
 
@@ -787,37 +742,26 @@ def main() -> None:
     # 准备姿态模型
     pose_model_path = Path(args.pose_model)
     if not pose_model_path.exists():
-        downloaded = download_pose_model()
+        downloaded = download_pose_model(pose_model_path)
         if downloaded is None:
-            print("无法准备姿态模型，请先运行 WebcamPoseDetection/download_model.py")
+            print("无法准备姿态模型，请检查网络连接或手动将模型放到 models/ 目录")
             return
         pose_model_path = Path(downloaded)
 
-    weight_path = Path(args.weight).expanduser() if args.weight else None
-    config_path = Path(args.config).expanduser()
-    try:
-        detector = create_default_detector(
-            weight_path=weight_path,
-            config_path=config_path,
-            conf_threshold=args.conf,
-            iou_threshold=args.iou,
-            device_target=args.device_target,
-            device_id=args.device_id,
-        )
-    except FileNotFoundError as exc:
-        print(f"MindYOLO文件缺失: {exc}")
-        return
-    except Exception as exc:  # pragma: no cover - MindSpore runtime dependent
-        print(f"MindYOLO初始化失败: {exc}")
+    # 准备YOLO模型
+    model_path = download_yolov7_tiny(Path(args.yolo_model))
+    if model_path is None:
         return
 
-    if detector is None:
+    model, device = load_model(model_path)
+    if model is None or device is None:
         return
 
     video_source: int | str = int(args.source) if args.source.isdigit() else args.source
 
     monitor = IntegratedSafetyMonitor(
-        detector,
+        model,
+        device,
         pose_model_path=str(pose_model_path),
         confidence_threshold=args.conf,
     )
